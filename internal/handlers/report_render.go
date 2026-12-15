@@ -616,6 +616,20 @@ func agedClaimAmountsOf(row repository.AgedClaimRow) []decimal.Decimal {
 	return []decimal.Decimal{row.LessThan1Month, row.Month1, row.Month2, row.Month3, row.Older, row.Total}
 }
 
+// agedHeader is the aged reports' header row: the default Xero Global columns,
+// or with a positive periodSize Xero's "Aging Periods" captions for that size.
+func agedHeader(periodSize int) models.ReportRow {
+	if periodSize <= 0 {
+		return headerRow("Contact", "< 1 Month", "1 Month", "2 Months", "3 Months", "Older", "Total")
+	}
+	n := strconv.Itoa
+	return headerRow("Contact", "Current",
+		"1 - "+n(periodSize)+" Days",
+		n(periodSize+1)+" - "+n(2*periodSize)+" Days",
+		n(2*periodSize+1)+" - "+n(3*periodSize)+" Days",
+		"Older", "Total")
+}
+
 // renderAged renders Xero's Aged Receivables Summary and Aged Payables Summary.
 // The two share a table — Xero's five ageing columns, one row per contact — and
 // differ in what the payables report adds around it:
@@ -638,7 +652,7 @@ func agedClaimAmountsOf(row repository.AgedClaimRow) []decimal.Decimal {
 //
 // `claims` is the Expense Claims block's rows. It is nil for the receivables
 // report; the block itself, and its subtotal, are printed only when it has rows.
-func renderAged(reportID, reportName, orgName string, asOf time.Time, rows []repository.AgedRow, claims []repository.AgedClaimRow) models.Report {
+func renderAged(reportID, reportName, orgName string, asOf time.Time, periodSize int, rows []repository.AgedRow, claims []repository.AgedClaimRow) models.Report {
 	r := models.Report{
 		ReportID:     reportID,
 		ReportName:   reportName,
@@ -650,7 +664,7 @@ func renderAged(reportID, reportName, orgName string, asOf time.Time, rows []rep
 		// Xero's five columns, in Xero's order. "< 1 Month" holds everything up
 		// to 30 days past due — including what is not yet due — and "Older" is
 		// everything past 120 days.
-		headerRow("Contact", "< 1 Month", "1 Month", "2 Months", "3 Months", "Older", "Total"),
+		agedHeader(periodSize),
 	}
 
 	payables := reportID == "AgedPayables"
@@ -1194,7 +1208,7 @@ func joinLabels(labels []string) string {
 // and a grand total. It carries the same ageing columns as the summary report,
 // so the two agree column by column. It is not the summary: the summary has one
 // row per contact and a Percentage of total row, this has one row per invoice.
-func renderAgedByContact(reportID, reportName, orgName string, asOf time.Time, rows []repository.AgedDetailRow) models.Report {
+func renderAgedByContact(reportID, reportName, orgName string, asOf time.Time, periodSize int, rows []repository.AgedDetailRow) models.Report {
 	r := models.Report{
 		ReportID:     reportID,
 		ReportName:   reportName,
@@ -1207,7 +1221,7 @@ func renderAgedByContact(reportID, reportName, orgName string, asOf time.Time, r
 		// by column. Xero's by-contact report has no reference file in
 		// docs/xero-reference, so nothing is added here that the summary's own
 		// reference does not carry — in particular no Percentage of total row.
-		headerRow("Contact", "< 1 Month", "1 Month", "2 Months", "3 Months", "Older", "Total"),
+		agedHeader(periodSize),
 	}
 	grand := make([]decimal.Decimal, 6)
 

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,10 @@ import (
 //	accountID               — repeatable UUID: restrict Account Transactions /
 //	                          General Ledger Detail to specific accounts
 //	contactID               — UUID: restrict an aged report to one contact
+//	periodSize              — days (1-366): aged reports only. Switches the five
+//	                          columns to Xero's "Aging Periods" layout, Current
+//	                          then three periods of this many days then Older;
+//	                          absent, the default `< 1 Month` … `Older` columns.
 //
 // Not yet implemented (Xero accepts them; we ignore them rather than pretend):
 // `periods`/`timeframe` multi-period columns, `trackingCategoryID` splits,
@@ -321,6 +326,19 @@ func contactIDFromQuery(c fiber.Ctx) (*uuid.UUID, error) {
 	return parseOptionalUUID(firstNonBlank(c.Query("contactID"), c.Query("ContactID")), "contactID")
 }
 
+// periodSizeFromQuery reads the optional aged-report `periodSize`; 0 is absent.
+func periodSizeFromQuery(c fiber.Ctx) (int, error) {
+	v := c.Query("periodSize")
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 366 {
+		return 0, fiber.NewError(fiber.StatusBadRequest, "invalid periodSize (expected 1-366 days)")
+	}
+	return n, nil
+}
+
 // aged renders one of the two aged summary reports. Both are the same table of
 // outstanding invoices by contact; the payables report is Xero's *three-block*
 // report, though, and adds the organisation's unpaid expense claims grouped by
@@ -342,18 +360,22 @@ func (h *ReportHandler) aged(c fiber.Ctx, invoiceType, reportID, name string) er
 	if err != nil {
 		return err
 	}
-	rows, err := h.repos.Reports.Aged(c.Context(), orgID, invoiceType, asOf, contactID)
+	periodSize, err := periodSizeFromQuery(c)
+	if err != nil {
+		return err
+	}
+	rows, err := h.repos.Reports.Aged(c.Context(), orgID, invoiceType, asOf, contactID, periodSize)
 	if err != nil {
 		return httpError(err)
 	}
 	var claims []repository.AgedClaimRow
 	if invoiceType == models.InvoiceTypeAccPay && contactID == nil {
-		claims, err = h.repos.Reports.AgedExpenseClaims(c.Context(), orgID, asOf)
+		claims, err = h.repos.Reports.AgedExpenseClaims(c.Context(), orgID, asOf, periodSize)
 		if err != nil {
 			return httpError(err)
 		}
 	}
-	return c.JSON(renderXeroReport(renderAged(reportID, name, h.orgName(c, orgID), asOf, rows, claims)))
+	return c.JSON(renderXeroReport(renderAged(reportID, name, h.orgName(c, orgID), asOf, periodSize, rows, claims)))
 }
 
 func (h *ReportHandler) agedByContact(c fiber.Ctx, invoiceType, reportID, name string) error {
@@ -366,11 +388,15 @@ func (h *ReportHandler) agedByContact(c fiber.Ctx, invoiceType, reportID, name s
 	if err != nil {
 		return err
 	}
-	rows, err := h.repos.Reports.AgedByContact(c.Context(), orgID, invoiceType, asOf, contactID)
+	periodSize, err := periodSizeFromQuery(c)
+	if err != nil {
+		return err
+	}
+	rows, err := h.repos.Reports.AgedByContact(c.Context(), orgID, invoiceType, asOf, contactID, periodSize)
 	if err != nil {
 		return httpError(err)
 	}
-	return c.JSON(renderXeroReport(renderAgedByContact(reportID, name, h.orgName(c, orgID), asOf, rows)))
+	return c.JSON(renderXeroReport(renderAgedByContact(reportID, name, h.orgName(c, orgID), asOf, periodSize, rows)))
 }
 
 func (h *ReportHandler) BankSummary(c fiber.Ctx) error {

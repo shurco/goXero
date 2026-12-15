@@ -19,6 +19,7 @@ package repository
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -599,11 +600,39 @@ type AgedRow struct {
 	Total          decimal.Decimal `json:"Total"`
 }
 
+// ageBand is one age column: the SQL condition on a row's age in days and the
+// alias it is selected as. The aliases are positional names — the scan order is
+// what gives the columns their meaning.
+type ageBand struct{ when, alias string }
+
+// ageBands is the column partition. `periodSize` 0 is the default one above.
+// A positive size is the Xero US "Aging Periods" layout, three periods of that
+// many days: Current (not yet due, or due on the as-at date), then 1..size,
+// size+1..2*size, 2*size+1..3*size, and Older beyond that. Both are five
+// exhaustive, disjoint bands, so every row lands in exactly one.
+func ageBands(periodSize int) []ageBand {
+	if periodSize <= 0 {
+		return []ageBand{
+			{"<= 30", "lt1month"},
+			{"BETWEEN 31 AND 60", "m1"},
+			{"BETWEEN 61 AND 90", "m2"},
+			{"BETWEEN 91 AND 120", "m3"},
+			{"> 120", "older"},
+		}
+	}
+	n := strconv.Itoa
+	return []ageBand{
+		{"<= 0", "lt1month"},
+		{"BETWEEN 1 AND " + n(periodSize), "m1"},
+		{"BETWEEN " + n(periodSize+1) + " AND " + n(2*periodSize), "m2"},
+		{"BETWEEN " + n(2*periodSize+1) + " AND " + n(3*periodSize), "m3"},
+		{"> " + n(3*periodSize), "older"},
+	}
+}
+
 // ageingBuckets renders the five age columns the aged reports share: how far
 // past its due date (falling back to the row's own date) an outstanding amount
-// falls. The bands are exhaustive over the integers — <= 30, 31-60, 61-90,
-// 91-120, > 120 — so every row lands in exactly one of them and the columns add
-// up to the report's total by construction.
+// falls, in the bands of ageBands.
 //
 // `age` is the SQL yielding a row's age in days and `amount` the SQL for its
 // outstanding value. With sum true each band is aggregated, which is what the
@@ -611,14 +640,8 @@ type AgedRow struct {
 // row's own value, which is what the per-invoice drill-down needs. Rendering
 // both from one table is what keeps the summary and the drill-down agreeing
 // column by column.
-func ageingBuckets(age, amount string, sum bool) string {
-	bands := []struct{ when, alias string }{
-		{"<= 30", "lt1month"},
-		{"BETWEEN 31 AND 60", "m1"},
-		{"BETWEEN 61 AND 90", "m2"},
-		{"BETWEEN 91 AND 120", "m3"},
-		{"> 120", "older"},
-	}
+func ageingBuckets(age, amount string, sum bool, periodSize int) string {
+	bands := ageBands(periodSize)
 	cols := make([]string, len(bands))
 	for i, b := range bands {
 		expr := "CASE WHEN " + age + " " + b.when + " THEN " + amount + " END"
@@ -670,16 +693,18 @@ const outstandingDocuments = `
 // Aged buckets every outstanding invoice of `invoiceType` as at `asOf` into
 // Xero's five columns by how far past its due date it is (see AgedRow).
 // `contactID` narrows the report to a single contact — the shape the two
-// `-by-contact` Xero endpoints need.
+// `-by-contact` Xero endpoints need. `periodSize` 0 keeps the default columns;
+// a positive size selects the Current + three periods + Older layout of
+// ageBands, whose five amounts land in the same AgedRow fields in order.
 //
 // Bucketing reads COALESCE(due_date, date) so the five buckets partition exactly
 // the rows the Total column sums: an invoice with no due date is aged from its
 // invoice date (Xero never leaves one out of a bucket), and a row can only be in
 // the report at all when its date is non-NULL, so the fallback can never itself
 // be NULL.
-func (r *ReportRepository) Aged(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedRow, error) {
+func (r *ReportRepository) Aged(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID, periodSize int) ([]AgedRow, error) {
 	q := `SELECT c.contact_id, c.name,
-		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", true) + `,
+		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", true, periodSize) + `,
 		        COALESCE(SUM(i.amount_due),0) AS total` + outstandingDocuments + `
 		  GROUP BY c.contact_id, c.name
 		  ORDER BY c.name`
@@ -723,9 +748,9 @@ type AgedDetailRow struct {
 // invoices, one row each instead of one row per contact, ordered by contact so
 // a renderer can block them. It reads the same rows, the same status and the
 // same age buckets as Aged — only the grouping differs.
-func (r *ReportRepository) AgedByContact(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedDetailRow, error) {
+func (r *ReportRepository) AgedByContact(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID, periodSize int) ([]AgedDetailRow, error) {
 	q := `SELECT c.contact_id, c.name, COALESCE(i.invoice_number,''), i.date, i.due_date,
-		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", false) + `,
+		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", false, periodSize) + `,
 		        i.amount_due` + outstandingDocuments + `
 		  ORDER BY c.name, COALESCE(i.due_date, i.date), i.invoice_number`
 	rows, err := r.pool.Query(ctx, q, orgID, invoiceType, asOf, contactID)
@@ -786,9 +811,9 @@ const ClaimantUnassigned = "Unassigned expense claim"
 // user's email when they have no name recorded, and only ever falls back to
 // ClaimantUnassigned when there is no user: the report never prints a name that
 // is not in the database.
-func (r *ReportRepository) AgedExpenseClaims(ctx context.Context, orgID uuid.UUID, asOf time.Time) ([]AgedClaimRow, error) {
+func (r *ReportRepository) AgedExpenseClaims(ctx context.Context, orgID uuid.UUID, asOf time.Time, periodSize int) ([]AgedClaimRow, error) {
 	q := `SELECT COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), u.email, $3) AS claimant,
-		        ` + ageingBuckets("$2::date - COALESCE(ec.payment_due_date, ec.reporting_date)", "ec.amount_due", true) + `,
+		        ` + ageingBuckets("$2::date - COALESCE(ec.payment_due_date, ec.reporting_date)", "ec.amount_due", true, periodSize) + `,
 		        COALESCE(SUM(ec.amount_due),0) AS total
 		   FROM expense_claims ec
 		   LEFT JOIN users u ON u.user_id = ec.user_id
