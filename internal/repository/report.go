@@ -19,6 +19,7 @@ package repository
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -187,18 +188,23 @@ func (r *ReportRepository) TrialBalance(ctx context.Context, orgID uuid.UUID, fr
 	if err != nil {
 		return nil, err
 	}
+	priorEarnings, err := r.priorYearsEarnings(ctx, orgID, ytdFrom)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT a.account_id, a.code, a.name, a.type,
 		        COALESCE(SUM(CASE WHEN l.journal_date >= $2 AND l.journal_date <= $3
 		                          THEN l.net_amount END),0) AS period_net,
 		        COALESCE(SUM(CASE WHEN l.journal_date >= $4 AND l.journal_date <= $3
 		                          THEN l.net_amount END),0) AS ytd_net,
-		        COALESCE(SUM(l.net_amount),0) AS closing
+		        COALESCE(SUM(l.net_amount),0) AS closing,
+		        COALESCE(a.system_account,'') = 'RETAINEDEARNINGS' AS is_retained_earnings
 		   FROM accounts a
 		   LEFT JOIN (`+periodJoin("$3")+`
 		   ) l ON l.account_id = a.account_id
 		  WHERE a.organisation_id = $1
-		  GROUP BY a.account_id, a.code, a.name, a.type
+		  GROUP BY a.account_id, a.code, a.name, a.type, a.system_account
 		  ORDER BY a.code`,
 		orgID, from, to, ytdFrom)
 	if err != nil {
@@ -212,15 +218,39 @@ func (r *ReportRepository) TrialBalance(ctx context.Context, orgID uuid.UUID, fr
 		// derived from the net, so no column can disagree with the one it was
 		// derived from.
 		var periodNet, ytdNet decimal.Decimal
+		var isRetainedEarnings bool
 		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType,
-			&periodNet, &ytdNet, &row.ClosingBalance); err != nil {
+			&periodNet, &ytdNet, &row.ClosingBalance, &isRetainedEarnings); err != nil {
 			return nil, err
+		}
+		if isRetainedEarnings {
+			row.ClosingBalance = row.ClosingBalance.Add(priorEarnings)
 		}
 		row.Debit, row.Credit = SplitSigned(periodNet)
 		row.YTDDebit, row.YTDCredit = SplitSigned(ytdNet)
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// priorYearsEarnings is the net result of every profit-and-loss account up to
+// the day before `ytdFrom` (the financial year start), signed like a journal line
+// (credit-negative). Xero's Trial Balance and Balance Sheet carry it on the
+// Retained Earnings account, because a year's profit is not posted into that
+// account until the year is closed: without it the balance-sheet accounts, which
+// are reported at their closing balance, and the profit-and-loss accounts, which
+// are reported for the year only, do not add to zero.
+func (r *ReportRepository) priorYearsEarnings(ctx context.Context, orgID uuid.UUID, ytdFrom time.Time) (decimal.Decimal, error) {
+	var sum decimal.Decimal
+	err := r.pool.QueryRow(ctx,
+		`SELECT COALESCE(SUM(l.net_amount),0)
+		   FROM gl_journal_lines l
+		   JOIN gl_journals j ON j.journal_id = l.journal_id
+		   JOIN accounts a ON a.account_id = l.account_id
+		  WHERE j.organisation_id = $1 AND j.journal_date < $2
+		    AND a.type IN (`+quotedList(pnlAccountTypes...)+`)`,
+		orgID, ytdFrom).Scan(&sum)
+	return sum, err
 }
 
 // PnLRow covers one line of the Profit & Loss statement. `Comparative` is nil
@@ -361,10 +391,15 @@ type BalanceSheetRow struct {
 	AccountCode string           `json:"AccountCode"`
 	AccountName string           `json:"AccountName"`
 	AccountType string           `json:"AccountType"`
+	SystemRole  string           `json:"-"`
 	Amount      decimal.Decimal  `json:"Amount"`
 	Comparative *decimal.Decimal `json:"Comparative,omitempty"`
 }
 
+// BalanceSheet. RetainedEarnings is the whole profit-and-loss roll-up, every year
+// to date; CurrentYearEarnings is the part of it earned in the financial year that
+// contains AsOf, and the rest was earned in the years before — what Xero prints as
+// Retained Earnings.
 type BalanceSheet struct {
 	AsOf                        time.Time         `json:"AsOf"`
 	ComparativeAsOf             *time.Time        `json:"ComparativeAsOf,omitempty"`
@@ -375,6 +410,8 @@ type BalanceSheet struct {
 	TotalLiabilities            decimal.Decimal   `json:"TotalLiabilities"`
 	TotalEquity                 decimal.Decimal   `json:"TotalEquity"`
 	RetainedEarnings            decimal.Decimal   `json:"RetainedEarnings"`
+	CurrentYearEarnings         decimal.Decimal   `json:"CurrentYearEarnings"`
+	ComparativeCurrentYear      *decimal.Decimal  `json:"ComparativeCurrentYearEarnings,omitempty"`
 	ComparativeTotalAssets      *decimal.Decimal  `json:"ComparativeTotalAssets,omitempty"`
 	ComparativeTotalLiabilities *decimal.Decimal  `json:"ComparativeTotalLiabilities,omitempty"`
 	ComparativeTotalEquity      *decimal.Decimal  `json:"ComparativeTotalEquity,omitempty"`
@@ -389,17 +426,29 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 	if cmp != nil && cmp.After(cutoff) {
 		cutoff = *cmp
 	}
+	yearStart, err := r.FinancialYearStart(ctx, orgID, asOf)
+	if err != nil {
+		return nil, err
+	}
+	cmpYearStart := time.Time{}
+	if cmp != nil {
+		if cmpYearStart, err = r.FinancialYearStart(ctx, orgID, *cmp); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := r.pool.Query(ctx,
-		`SELECT a.account_id, a.code, a.name, a.type,
+		`SELECT a.account_id, a.code, a.name, a.type, COALESCE(a.system_account,''),
 		        COALESCE(SUM(CASE WHEN l.journal_date <= $2 THEN l.net_amount END),0) AS balance,
-		        COALESCE(SUM(CASE WHEN l.journal_date <= $3 THEN l.net_amount END),0) AS comparative
+		        COALESCE(SUM(CASE WHEN l.journal_date <= $3 THEN l.net_amount END),0) AS comparative,
+		        COALESCE(SUM(CASE WHEN l.journal_date >= $5 AND l.journal_date <= $2 THEN l.net_amount END),0) AS year_balance,
+		        COALESCE(SUM(CASE WHEN l.journal_date >= $6 AND l.journal_date <= $3 THEN l.net_amount END),0) AS year_comparative
 		   FROM accounts a
 		   LEFT JOIN (`+periodJoin("$4")+`
 		   ) l ON l.account_id = a.account_id
 		  WHERE a.organisation_id = $1
-		  GROUP BY a.account_id, a.code, a.name, a.type
+		  GROUP BY a.account_id, a.code, a.name, a.type, a.system_account
 		  ORDER BY a.type, a.code`,
-		orgID, asOf, cmpAsOf(cmp), cutoff)
+		orgID, asOf, cmpAsOf(cmp), cutoff, yearStart, cmpYearStart)
 	if err != nil {
 		return nil, err
 	}
@@ -412,12 +461,13 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 		bs.ComparativeTotalLiabilities = zeroPtr()
 		bs.ComparativeTotalEquity = zeroPtr()
 		bs.ComparativeRetainedEarnings = zeroPtr()
+		bs.ComparativeCurrentYear = zeroPtr()
 	}
 	for rows.Next() {
 		var row BalanceSheetRow
-		var comparative decimal.Decimal
-		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType,
-			&row.Amount, &comparative); err != nil {
+		var comparative, yearBalance, yearComparative decimal.Decimal
+		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType, &row.SystemRole,
+			&row.Amount, &comparative, &yearBalance, &yearComparative); err != nil {
 			return nil, err
 		}
 		// Liabilities and equity are credit-normal — flip the sign so they
@@ -433,7 +483,24 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 			row.Comparative = &comparative
 		}
 		switch row.AccountType {
-		case models.AccountTypeBank, models.AccountTypeCurrent, models.AccountTypeFixed,
+		case models.AccountTypeBank:
+			// Xero reports an overdrawn bank account as a current liability, each
+			// column on its own: an account in credit at the comparative date and
+			// overdrawn now stands on both sides.
+			asset, liability := splitOverdraft(row, comparative, cmp != nil)
+			bs.Assets = append(bs.Assets, asset)
+			bs.TotalAssets = bs.TotalAssets.Add(asset.Amount)
+			if bs.ComparativeTotalAssets != nil {
+				*bs.ComparativeTotalAssets = bs.ComparativeTotalAssets.Add(*asset.Comparative)
+			}
+			if liability != nil {
+				bs.Liabilities = append(bs.Liabilities, *liability)
+				bs.TotalLiabilities = bs.TotalLiabilities.Add(liability.Amount)
+				if bs.ComparativeTotalLiabilities != nil {
+					*bs.ComparativeTotalLiabilities = bs.ComparativeTotalLiabilities.Add(*liability.Comparative)
+				}
+			}
+		case models.AccountTypeCurrent, models.AccountTypeFixed,
 			models.AccountTypePrepayment, models.AccountTypeInventory, models.AccountTypeNonCurrent:
 			bs.Assets = append(bs.Assets, row)
 			bs.TotalAssets = bs.TotalAssets.Add(row.Amount)
@@ -458,8 +525,10 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 			models.AccountTypeOverheads, models.AccountTypeDepreciatn, models.AccountTypeWages:
 			// Net P/L rolls into retained earnings.
 			bs.RetainedEarnings = bs.RetainedEarnings.Sub(row.Amount)
+			bs.CurrentYearEarnings = bs.CurrentYearEarnings.Sub(yearBalance)
 			if bs.ComparativeRetainedEarnings != nil {
 				*bs.ComparativeRetainedEarnings = bs.ComparativeRetainedEarnings.Sub(comparative)
+				*bs.ComparativeCurrentYear = bs.ComparativeCurrentYear.Sub(yearComparative)
 			}
 		}
 	}
@@ -468,6 +537,32 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 		*bs.ComparativeTotalEquity = bs.ComparativeTotalEquity.Add(*bs.ComparativeRetainedEarnings)
 	}
 	return bs, rows.Err()
+}
+
+// splitOverdraft returns the asset line of a bank account — what is in credit —
+// and, when any column is overdrawn, the liability line carrying the overdraft
+// as a positive amount. Both lines always carry a Comparative, so the caller can
+// total either side without checking for one.
+func splitOverdraft(row BalanceSheetRow, comparative decimal.Decimal, hasComparative bool) (asset BalanceSheetRow, liability *BalanceSheetRow) {
+	inCredit := func(v decimal.Decimal) decimal.Decimal { return decimal.Max(v, decimal.Zero) }
+	overdrawn := func(v decimal.Decimal) decimal.Decimal { return decimal.Max(v.Neg(), decimal.Zero) }
+
+	asset = row
+	asset.Amount = inCredit(row.Amount)
+	assetCmp := inCredit(comparative)
+	asset.Comparative = &assetCmp
+
+	if overdrawn(row.Amount).IsZero() && overdrawn(comparative).IsZero() {
+		return asset, nil
+	}
+	l := row
+	l.Amount = overdrawn(row.Amount)
+	liabilityCmp := overdrawn(comparative)
+	l.Comparative = &liabilityCmp
+	if !hasComparative {
+		asset.Comparative, l.Comparative = nil, nil
+	}
+	return asset, &l
 }
 
 func cmpAsOf(p *time.Time) time.Time {
@@ -505,11 +600,39 @@ type AgedRow struct {
 	Total          decimal.Decimal `json:"Total"`
 }
 
+// ageBand is one age column: the SQL condition on a row's age in days and the
+// alias it is selected as. The aliases are positional names — the scan order is
+// what gives the columns their meaning.
+type ageBand struct{ when, alias string }
+
+// ageBands is the column partition. `periodSize` 0 is the default one above.
+// A positive size is the Xero US "Aging Periods" layout, three periods of that
+// many days: Current (not yet due, or due on the as-at date), then 1..size,
+// size+1..2*size, 2*size+1..3*size, and Older beyond that. Both are five
+// exhaustive, disjoint bands, so every row lands in exactly one.
+func ageBands(periodSize int) []ageBand {
+	if periodSize <= 0 {
+		return []ageBand{
+			{"<= 30", "lt1month"},
+			{"BETWEEN 31 AND 60", "m1"},
+			{"BETWEEN 61 AND 90", "m2"},
+			{"BETWEEN 91 AND 120", "m3"},
+			{"> 120", "older"},
+		}
+	}
+	n := strconv.Itoa
+	return []ageBand{
+		{"<= 0", "lt1month"},
+		{"BETWEEN 1 AND " + n(periodSize), "m1"},
+		{"BETWEEN " + n(periodSize+1) + " AND " + n(2*periodSize), "m2"},
+		{"BETWEEN " + n(2*periodSize+1) + " AND " + n(3*periodSize), "m3"},
+		{"> " + n(3*periodSize), "older"},
+	}
+}
+
 // ageingBuckets renders the five age columns the aged reports share: how far
 // past its due date (falling back to the row's own date) an outstanding amount
-// falls. The bands are exhaustive over the integers — <= 30, 31-60, 61-90,
-// 91-120, > 120 — so every row lands in exactly one of them and the columns add
-// up to the report's total by construction.
+// falls, in the bands of ageBands.
 //
 // `age` is the SQL yielding a row's age in days and `amount` the SQL for its
 // outstanding value. With sum true each band is aggregated, which is what the
@@ -517,14 +640,8 @@ type AgedRow struct {
 // row's own value, which is what the per-invoice drill-down needs. Rendering
 // both from one table is what keeps the summary and the drill-down agreeing
 // column by column.
-func ageingBuckets(age, amount string, sum bool) string {
-	bands := []struct{ when, alias string }{
-		{"<= 30", "lt1month"},
-		{"BETWEEN 31 AND 60", "m1"},
-		{"BETWEEN 61 AND 90", "m2"},
-		{"BETWEEN 91 AND 120", "m3"},
-		{"> 120", "older"},
-	}
+func ageingBuckets(age, amount string, sum bool, periodSize int) string {
+	bands := ageBands(periodSize)
 	cols := make([]string, len(bands))
 	for i, b := range bands {
 		expr := "CASE WHEN " + age + " " + b.when + " THEN " + amount + " END"
@@ -536,31 +653,59 @@ func ageingBuckets(age, amount string, sum bool) string {
 	return strings.Join(cols, ",\n\t\t        ")
 }
 
-// outstandingInvoices selects the invoices both aged by-contact reports read:
-// authorised, still owing something, dated on or before the report date, and
-// optionally narrowed to one contact. The summary and the drill-down share it
-// so they can never disagree about which invoices the report is about.
-const outstandingInvoices = `
-		   FROM invoices i JOIN contacts c ON c.contact_id = i.contact_id
-		  WHERE i.organisation_id=$1 AND i.type=$2
-		    AND i.status='AUTHORISED' AND i.amount_due > 0
-		    AND i.date <= $3::date
+// outstandingDocuments selects what the aged reports and the Executive Summary
+// AR/AP figures read, as at the report date ($3): the invoices of type $2 dated
+// on or before it, each less the payments and credit-note allocations dated on
+// or before it (never today's amount_due, which a later payment would change),
+// plus the authorised credit notes of that side as negative amounts, less what
+// was allocated or refunded by then, so the total matches the AR/AP control
+// account. Voided, deleted and draft documents are out, and so is anything
+// that nets to zero. $4 optionally narrows to one contact. The summary, the
+// drill-down and the KPI share it so they can never disagree. Prepayments and
+// overpayments are not included: nothing records when their credit was used.
+const outstandingDocuments = `
+		   FROM (
+		        SELECT i.contact_id, i.invoice_number, i.date, i.due_date,
+		               i.total
+		                 - COALESCE((SELECT SUM(p.amount) FROM payments p
+		                              WHERE p.invoice_id = i.invoice_id AND p.status <> 'VOIDED'
+		                                AND p.date <= $3::date), 0)
+		                 - COALESCE((SELECT SUM(a.amount) FROM credit_note_allocations a
+		                              WHERE a.invoice_id = i.invoice_id AND a.date <= $3::date), 0) AS amount_due
+		          FROM invoices i
+		         WHERE i.organisation_id=$1 AND i.type=$2
+		           AND i.status IN ('AUTHORISED','PAID') AND i.date <= $3::date
+		        UNION ALL
+		        SELECT cn.contact_id, cn.credit_note_number, cn.date, cn.due_date,
+		               -(cn.total
+		                 - COALESCE((SELECT SUM(a.amount) FROM credit_note_allocations a
+		                              WHERE a.credit_note_id = cn.credit_note_id AND a.date <= $3::date), 0)
+		                 - COALESCE((SELECT SUM(p.amount) FROM payments p
+		                              WHERE p.credit_note_id = cn.credit_note_id AND p.status <> 'VOIDED'
+		                                AND p.date <= $3::date), 0))
+		          FROM credit_notes cn
+		         WHERE cn.organisation_id=$1 AND cn.type = $2::text || 'CREDIT'
+		           AND cn.status IN ('AUTHORISED','PAID') AND cn.date <= $3::date
+		   ) i JOIN contacts c ON c.contact_id = i.contact_id
+		  WHERE i.amount_due <> 0
 		    AND ($4::uuid IS NULL OR i.contact_id = $4)`
 
 // Aged buckets every outstanding invoice of `invoiceType` as at `asOf` into
 // Xero's five columns by how far past its due date it is (see AgedRow).
 // `contactID` narrows the report to a single contact — the shape the two
-// `-by-contact` Xero endpoints need.
+// `-by-contact` Xero endpoints need. `periodSize` 0 keeps the default columns;
+// a positive size selects the Current + three periods + Older layout of
+// ageBands, whose five amounts land in the same AgedRow fields in order.
 //
 // Bucketing reads COALESCE(due_date, date) so the five buckets partition exactly
 // the rows the Total column sums: an invoice with no due date is aged from its
 // invoice date (Xero never leaves one out of a bucket), and a row can only be in
 // the report at all when its date is non-NULL, so the fallback can never itself
 // be NULL.
-func (r *ReportRepository) Aged(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedRow, error) {
+func (r *ReportRepository) Aged(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID, periodSize int) ([]AgedRow, error) {
 	q := `SELECT c.contact_id, c.name,
-		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", true) + `,
-		        COALESCE(SUM(i.amount_due),0) AS total` + outstandingInvoices + `
+		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", true, periodSize) + `,
+		        COALESCE(SUM(i.amount_due),0) AS total` + outstandingDocuments + `
 		  GROUP BY c.contact_id, c.name
 		  ORDER BY c.name`
 	rows, err := r.pool.Query(ctx, q, orgID, invoiceType, asOf, contactID)
@@ -603,10 +748,10 @@ type AgedDetailRow struct {
 // invoices, one row each instead of one row per contact, ordered by contact so
 // a renderer can block them. It reads the same rows, the same status and the
 // same age buckets as Aged — only the grouping differs.
-func (r *ReportRepository) AgedByContact(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedDetailRow, error) {
+func (r *ReportRepository) AgedByContact(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID, periodSize int) ([]AgedDetailRow, error) {
 	q := `SELECT c.contact_id, c.name, COALESCE(i.invoice_number,''), i.date, i.due_date,
-		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", false) + `,
-		        i.amount_due` + outstandingInvoices + `
+		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", false, periodSize) + `,
+		        i.amount_due` + outstandingDocuments + `
 		  ORDER BY c.name, COALESCE(i.due_date, i.date), i.invoice_number`
 	rows, err := r.pool.Query(ctx, q, orgID, invoiceType, asOf, contactID)
 	if err != nil {
@@ -666,9 +811,9 @@ const ClaimantUnassigned = "Unassigned expense claim"
 // user's email when they have no name recorded, and only ever falls back to
 // ClaimantUnassigned when there is no user: the report never prints a name that
 // is not in the database.
-func (r *ReportRepository) AgedExpenseClaims(ctx context.Context, orgID uuid.UUID, asOf time.Time) ([]AgedClaimRow, error) {
+func (r *ReportRepository) AgedExpenseClaims(ctx context.Context, orgID uuid.UUID, asOf time.Time, periodSize int) ([]AgedClaimRow, error) {
 	q := `SELECT COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), u.email, $3) AS claimant,
-		        ` + ageingBuckets("$2::date - COALESCE(ec.payment_due_date, ec.reporting_date)", "ec.amount_due", true) + `,
+		        ` + ageingBuckets("$2::date - COALESCE(ec.payment_due_date, ec.reporting_date)", "ec.amount_due", true, periodSize) + `,
 		        COALESCE(SUM(ec.amount_due),0) AS total
 		   FROM expense_claims ec
 		   LEFT JOIN users u ON u.user_id = ec.user_id
@@ -918,18 +1063,24 @@ func (r *ReportRepository) CashSummary(ctx context.Context, orgID uuid.UUID, fro
 		),
 		-- The cash each document received in the period, and the share of the
 		-- document that cash explains. An allocated credit note is part of the
-		-- settlement, so the credit note's own coding is subtracted from the
-		-- accounts it names further down.
+		-- settlement, so it is counted once per invoice, on the invoice's first
+		-- payment of the period, and the credit note's own coding is subtracted
+		-- from the accounts it names further down. A voided payment moved no cash.
 		doc_pay AS (
 		    SELECT p.payment_type, p.amount, i.invoice_id, i.type AS doc_type,
-		           i.line_amount_types,
-		           LEAST(1, (p.amount + COALESCE(ca.amount,0)) / NULLIF(i.total,0)) AS frac
-		      FROM payments p
+		           i.line_amount_types, p.first_pay,
+		           LEAST(1, (p.amount + CASE WHEN p.first_pay THEN COALESCE(ca.amount,0) ELSE 0 END)
+		                    / NULLIF(i.total,0)) AS frac
+		      FROM (SELECT p.*,
+		                   ROW_NUMBER() OVER (PARTITION BY p.invoice_id
+		                                      ORDER BY p.date, p.created_at, p.payment_id) = 1 AS first_pay
+		              FROM payments p
+		             WHERE p.organisation_id = $1 AND p.date BETWEEN $2 AND $3
+		               AND p.status <> 'VOIDED') p
 		      JOIN invoices i ON i.invoice_id = p.invoice_id
 		      LEFT JOIN (SELECT ca.invoice_id, SUM(ca.amount) AS amount
 		                   FROM credit_note_allocations ca GROUP BY ca.invoice_id) ca
 		        ON ca.invoice_id = p.invoice_id
-		     WHERE p.organisation_id = $1 AND p.date BETWEEN $2 AND $3
 		),
 		-- A line's coding is its account code; the id beside it is populated by
 		-- the import but not by every path that writes a line, so the code is
@@ -959,7 +1110,7 @@ func (r *ReportRepository) CashSummary(ctx context.Context, orgID uuid.UUID, fro
 		             * ROUND(li.tax_amount * ca.amount / NULLIF(cn.total,0), 2) AS tax
 		      FROM credit_note_allocations ca
 		      JOIN credit_notes cn ON cn.credit_note_id = ca.credit_note_id
-		      JOIN doc_pay dp ON dp.invoice_id = ca.invoice_id
+		      JOIN doc_pay dp ON dp.invoice_id = ca.invoice_id AND dp.first_pay
 		      JOIN credit_note_line_items li ON li.credit_note_id = cn.credit_note_id
 		      JOIN accounts a ON a.organisation_id = cn.organisation_id AND a.code = li.account_code
 		),
@@ -1373,7 +1524,7 @@ type ExecutiveKPI struct {
 }
 
 // ExecutiveSummary derives high-level KPIs over the given period by
-// re-using PnL + BankSummary + invoices.amount_due aggregates.
+// re-using PnL + BankSummary + the as-at outstanding documents.
 func (r *ReportRepository) ExecutiveSummary(ctx context.Context, orgID uuid.UUID, from, to time.Time) ([]ExecutiveKPI, error) {
 	pnl, err := r.ProfitAndLoss(ctx, orgID, Period{From: from, To: to}, nil)
 	if err != nil {
@@ -1393,24 +1544,18 @@ func (r *ReportRepository) ExecutiveSummary(ctx context.Context, orgID uuid.UUID
 		spent = spent.Add(b.CashSpent)
 		closing = closing.Add(b.ClosingBalance)
 	}
-	// Receivables / payables — approximate AR/AP via authorised invoices.
+	// Receivables / payables are as-at figures over the same documents the aged
+	// reports list, so the KPI and the aged total agree.
 	var ar, ap decimal.Decimal
-	// Both are as-at figures: invoice the contact after the report date and it
-	// must not be in the receivable yet. This is exactly the row set (and the
-	// total) the aged reports above return, so the KPI and the drill-down agree.
-	if err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(amount_due),0) FROM invoices
-		  WHERE organisation_id=$1 AND type=$2 AND status='AUTHORISED'
-		    AND amount_due > 0 AND date <= $3::date`,
-		orgID, models.InvoiceTypeAccRec, to).Scan(&ar); err != nil {
-		return nil, err
-	}
-	if err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(amount_due),0) FROM invoices
-		  WHERE organisation_id=$1 AND type=$2 AND status='AUTHORISED'
-		    AND amount_due > 0 AND date <= $3::date`,
-		orgID, models.InvoiceTypeAccPay, to).Scan(&ap); err != nil {
-		return nil, err
+	for _, kpi := range []struct {
+		invoiceType string
+		dst         *decimal.Decimal
+	}{{models.InvoiceTypeAccRec, &ar}, {models.InvoiceTypeAccPay, &ap}} {
+		if err := r.pool.QueryRow(ctx,
+			`SELECT COALESCE(SUM(i.amount_due),0)`+outstandingDocuments,
+			orgID, kpi.invoiceType, to, (*uuid.UUID)(nil)).Scan(kpi.dst); err != nil {
+			return nil, err
+		}
 	}
 
 	return []ExecutiveKPI{

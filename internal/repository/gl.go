@@ -145,7 +145,7 @@ func insertJournal(
 			  (journal_id, account_id, description, tax_type, tax_amount, net_amount, gross_amount)
 			 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7)`,
 			journalID, l.AccountID, l.Description, l.TaxType,
-			l.TaxAmount, l.NetAmount, l.NetAmount.Add(signedTaxFromNet(l.NetAmount, l.TaxAmount)),
+			l.TaxAmount, l.NetAmount, l.NetAmount.Add(signedTaxFromNet(l.NetAmount, l.TaxAmount.Abs())),
 		); err != nil {
 			return err
 		}
@@ -154,7 +154,8 @@ func insertJournal(
 }
 
 // signedTaxFromNet keeps tax sign aligned with the net amount so gross = net+tax
-// stays linear regardless of credit/debit.
+// stays linear regardless of credit/debit. The stored tax_amount is signed by
+// document direction instead, so callers pass its magnitude.
 func signedTaxFromNet(net, tax decimal.Decimal) decimal.Decimal {
 	if net.IsNegative() {
 		return tax.Neg()
@@ -554,7 +555,7 @@ func postCreditNoteJournal(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, cn *
 			AccountID:   id,
 			Description: li.Description,
 			TaxType:     li.TaxType,
-			TaxAmount:   tax,
+			TaxAmount:   tax.Neg(), // a credit note reverses its original, so its tax is stored negative (see migration 00025)
 			NetAmount:   net.Mul(sign.Neg()),
 		})
 	}
