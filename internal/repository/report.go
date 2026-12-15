@@ -630,15 +630,41 @@ func ageingBuckets(age, amount string, sum bool) string {
 	return strings.Join(cols, ",\n\t\t        ")
 }
 
-// outstandingInvoices selects the invoices both aged by-contact reports read:
-// authorised, still owing something, dated on or before the report date, and
-// optionally narrowed to one contact. The summary and the drill-down share it
-// so they can never disagree about which invoices the report is about.
-const outstandingInvoices = `
-		   FROM invoices i JOIN contacts c ON c.contact_id = i.contact_id
-		  WHERE i.organisation_id=$1 AND i.type=$2
-		    AND i.status='AUTHORISED' AND i.amount_due > 0
-		    AND i.date <= $3::date
+// outstandingDocuments selects what the aged reports and the Executive Summary
+// AR/AP figures read, as at the report date ($3): the invoices of type $2 dated
+// on or before it, each less the payments and credit-note allocations dated on
+// or before it (never today's amount_due, which a later payment would change),
+// plus the authorised credit notes of that side as negative amounts, less what
+// was allocated or refunded by then, so the total matches the AR/AP control
+// account. Voided, deleted and draft documents are out, and so is anything
+// that nets to zero. $4 optionally narrows to one contact. The summary, the
+// drill-down and the KPI share it so they can never disagree. Prepayments and
+// overpayments are not included: nothing records when their credit was used.
+const outstandingDocuments = `
+		   FROM (
+		        SELECT i.contact_id, i.invoice_number, i.date, i.due_date,
+		               i.total
+		                 - COALESCE((SELECT SUM(p.amount) FROM payments p
+		                              WHERE p.invoice_id = i.invoice_id AND p.status <> 'VOIDED'
+		                                AND p.date <= $3::date), 0)
+		                 - COALESCE((SELECT SUM(a.amount) FROM credit_note_allocations a
+		                              WHERE a.invoice_id = i.invoice_id AND a.date <= $3::date), 0) AS amount_due
+		          FROM invoices i
+		         WHERE i.organisation_id=$1 AND i.type=$2
+		           AND i.status IN ('AUTHORISED','PAID') AND i.date <= $3::date
+		        UNION ALL
+		        SELECT cn.contact_id, cn.credit_note_number, cn.date, cn.due_date,
+		               -(cn.total
+		                 - COALESCE((SELECT SUM(a.amount) FROM credit_note_allocations a
+		                              WHERE a.credit_note_id = cn.credit_note_id AND a.date <= $3::date), 0)
+		                 - COALESCE((SELECT SUM(p.amount) FROM payments p
+		                              WHERE p.credit_note_id = cn.credit_note_id AND p.status <> 'VOIDED'
+		                                AND p.date <= $3::date), 0))
+		          FROM credit_notes cn
+		         WHERE cn.organisation_id=$1 AND cn.type = $2::text || 'CREDIT'
+		           AND cn.status IN ('AUTHORISED','PAID') AND cn.date <= $3::date
+		   ) i JOIN contacts c ON c.contact_id = i.contact_id
+		  WHERE i.amount_due <> 0
 		    AND ($4::uuid IS NULL OR i.contact_id = $4)`
 
 // Aged buckets every outstanding invoice of `invoiceType` as at `asOf` into
@@ -654,7 +680,7 @@ const outstandingInvoices = `
 func (r *ReportRepository) Aged(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedRow, error) {
 	q := `SELECT c.contact_id, c.name,
 		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", true) + `,
-		        COALESCE(SUM(i.amount_due),0) AS total` + outstandingInvoices + `
+		        COALESCE(SUM(i.amount_due),0) AS total` + outstandingDocuments + `
 		  GROUP BY c.contact_id, c.name
 		  ORDER BY c.name`
 	rows, err := r.pool.Query(ctx, q, orgID, invoiceType, asOf, contactID)
@@ -700,7 +726,7 @@ type AgedDetailRow struct {
 func (r *ReportRepository) AgedByContact(ctx context.Context, orgID uuid.UUID, invoiceType string, asOf time.Time, contactID *uuid.UUID) ([]AgedDetailRow, error) {
 	q := `SELECT c.contact_id, c.name, COALESCE(i.invoice_number,''), i.date, i.due_date,
 		        ` + ageingBuckets("$3::date - COALESCE(i.due_date, i.date)", "i.amount_due", false) + `,
-		        i.amount_due` + outstandingInvoices + `
+		        i.amount_due` + outstandingDocuments + `
 		  ORDER BY c.name, COALESCE(i.due_date, i.date), i.invoice_number`
 	rows, err := r.pool.Query(ctx, q, orgID, invoiceType, asOf, contactID)
 	if err != nil {
@@ -1473,7 +1499,7 @@ type ExecutiveKPI struct {
 }
 
 // ExecutiveSummary derives high-level KPIs over the given period by
-// re-using PnL + BankSummary + invoices.amount_due aggregates.
+// re-using PnL + BankSummary + the as-at outstanding documents.
 func (r *ReportRepository) ExecutiveSummary(ctx context.Context, orgID uuid.UUID, from, to time.Time) ([]ExecutiveKPI, error) {
 	pnl, err := r.ProfitAndLoss(ctx, orgID, Period{From: from, To: to}, nil)
 	if err != nil {
@@ -1493,24 +1519,18 @@ func (r *ReportRepository) ExecutiveSummary(ctx context.Context, orgID uuid.UUID
 		spent = spent.Add(b.CashSpent)
 		closing = closing.Add(b.ClosingBalance)
 	}
-	// Receivables / payables — approximate AR/AP via authorised invoices.
+	// Receivables / payables are as-at figures over the same documents the aged
+	// reports list, so the KPI and the aged total agree.
 	var ar, ap decimal.Decimal
-	// Both are as-at figures: invoice the contact after the report date and it
-	// must not be in the receivable yet. This is exactly the row set (and the
-	// total) the aged reports above return, so the KPI and the drill-down agree.
-	if err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(amount_due),0) FROM invoices
-		  WHERE organisation_id=$1 AND type=$2 AND status='AUTHORISED'
-		    AND amount_due > 0 AND date <= $3::date`,
-		orgID, models.InvoiceTypeAccRec, to).Scan(&ar); err != nil {
-		return nil, err
-	}
-	if err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(amount_due),0) FROM invoices
-		  WHERE organisation_id=$1 AND type=$2 AND status='AUTHORISED'
-		    AND amount_due > 0 AND date <= $3::date`,
-		orgID, models.InvoiceTypeAccPay, to).Scan(&ap); err != nil {
-		return nil, err
+	for _, kpi := range []struct {
+		invoiceType string
+		dst         *decimal.Decimal
+	}{{models.InvoiceTypeAccRec, &ar}, {models.InvoiceTypeAccPay, &ap}} {
+		if err := r.pool.QueryRow(ctx,
+			`SELECT COALESCE(SUM(i.amount_due),0)`+outstandingDocuments,
+			orgID, kpi.invoiceType, to, (*uuid.UUID)(nil)).Scan(kpi.dst); err != nil {
+			return nil, err
+		}
 	}
 
 	return []ExecutiveKPI{
