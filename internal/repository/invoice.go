@@ -323,7 +323,8 @@ func (r *InvoiceRepository) Update(ctx context.Context, orgID uuid.UUID, inv *mo
 
 // Delete is really a soft-delete: DRAFT/SUBMITTED invoices become DELETED;
 // AUTHORISED invoices become VOIDED (and their GL entry is reversed).
-// PAID/VOIDED/DELETED invoices cannot be touched again.
+// PAID/VOIDED/DELETED invoices, and any invoice with payments or credit
+// allocations, cannot be touched (ErrForbidden).
 func (r *InvoiceRepository) Delete(ctx context.Context, orgID, id uuid.UUID) error {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -346,6 +347,19 @@ func (r *InvoiceRepository) Delete(ctx context.Context, orgID, id uuid.UUID) err
 	case models.InvoiceStatusPaid,
 		models.InvoiceStatusVoided,
 		models.InvoiceStatusDeleted:
+		return ErrForbidden
+	}
+	// Xero refuses to void an invoice that is settled in any part: voiding
+	// would drop only the invoice journal and strand the payment journals.
+	var settled bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM payments WHERE invoice_id=$1 AND status<>'VOIDED')
+		    OR EXISTS (SELECT 1 FROM credit_note_allocations WHERE invoice_id=$1)
+		    OR EXISTS (SELECT 1 FROM invoices WHERE invoice_id=$1 AND (amount_paid>0 OR amount_credited>0))`,
+		id).Scan(&settled); err != nil {
+		return err
+	}
+	if settled {
 		return ErrForbidden
 	}
 	target := models.InvoiceStatusDeleted
@@ -528,7 +542,8 @@ func loadInvoiceTx(ctx context.Context, tx pgx.Tx, orgID, id uuid.UUID) (*models
 	return inv, rows.Err()
 }
 
-// Summary is used by the dashboard.
+// Summary is used by the dashboard. TotalDue is the open receivables balance:
+// AUTHORISED sales invoices only (not bills, not voided/deleted documents).
 type Summary struct {
 	TotalInvoices int
 	Draft         int
@@ -548,7 +563,7 @@ func (r *InvoiceRepository) Summary(ctx context.Context, orgID uuid.UUID) (*Summ
 			COUNT(*) FILTER (WHERE status='AUTHORISED'),
 			COUNT(*) FILTER (WHERE status='PAID'),
 			COUNT(*) FILTER (WHERE status='AUTHORISED' AND due_date < CURRENT_DATE),
-			COALESCE(SUM(amount_due),0),
+			COALESCE(SUM(amount_due) FILTER (WHERE status='AUTHORISED' AND type='ACCREC'),0),
 			COALESCE(SUM(amount_paid),0)
 		FROM invoices WHERE organisation_id=$1`, orgID).
 		Scan(&s.TotalInvoices, &s.Draft, &s.Authorised, &s.Paid, &s.Overdue, &s.TotalDue, &s.TotalPaid)
