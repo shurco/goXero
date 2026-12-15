@@ -1012,18 +1012,24 @@ func (r *ReportRepository) CashSummary(ctx context.Context, orgID uuid.UUID, fro
 		),
 		-- The cash each document received in the period, and the share of the
 		-- document that cash explains. An allocated credit note is part of the
-		-- settlement, so the credit note's own coding is subtracted from the
-		-- accounts it names further down.
+		-- settlement, so it is counted once per invoice, on the invoice's first
+		-- payment of the period, and the credit note's own coding is subtracted
+		-- from the accounts it names further down. A voided payment moved no cash.
 		doc_pay AS (
 		    SELECT p.payment_type, p.amount, i.invoice_id, i.type AS doc_type,
-		           i.line_amount_types,
-		           LEAST(1, (p.amount + COALESCE(ca.amount,0)) / NULLIF(i.total,0)) AS frac
-		      FROM payments p
+		           i.line_amount_types, p.first_pay,
+		           LEAST(1, (p.amount + CASE WHEN p.first_pay THEN COALESCE(ca.amount,0) ELSE 0 END)
+		                    / NULLIF(i.total,0)) AS frac
+		      FROM (SELECT p.*,
+		                   ROW_NUMBER() OVER (PARTITION BY p.invoice_id
+		                                      ORDER BY p.date, p.created_at, p.payment_id) = 1 AS first_pay
+		              FROM payments p
+		             WHERE p.organisation_id = $1 AND p.date BETWEEN $2 AND $3
+		               AND p.status <> 'VOIDED') p
 		      JOIN invoices i ON i.invoice_id = p.invoice_id
 		      LEFT JOIN (SELECT ca.invoice_id, SUM(ca.amount) AS amount
 		                   FROM credit_note_allocations ca GROUP BY ca.invoice_id) ca
 		        ON ca.invoice_id = p.invoice_id
-		     WHERE p.organisation_id = $1 AND p.date BETWEEN $2 AND $3
 		),
 		-- A line's coding is its account code; the id beside it is populated by
 		-- the import but not by every path that writes a line, so the code is
@@ -1053,7 +1059,7 @@ func (r *ReportRepository) CashSummary(ctx context.Context, orgID uuid.UUID, fro
 		             * ROUND(li.tax_amount * ca.amount / NULLIF(cn.total,0), 2) AS tax
 		      FROM credit_note_allocations ca
 		      JOIN credit_notes cn ON cn.credit_note_id = ca.credit_note_id
-		      JOIN doc_pay dp ON dp.invoice_id = ca.invoice_id
+		      JOIN doc_pay dp ON dp.invoice_id = ca.invoice_id AND dp.first_pay
 		      JOIN credit_note_line_items li ON li.credit_note_id = cn.credit_note_id
 		      JOIN accounts a ON a.organisation_id = cn.organisation_id AND a.code = li.account_code
 		),
