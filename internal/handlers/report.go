@@ -130,7 +130,11 @@ func (h *ReportHandler) ProfitAndLoss(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	from, err := dateParam(c, "fromDate", time.Date(to.Year(), 1, 1, 0, 0, 0, 0, time.UTC))
+	yearStart, err := h.repos.Reports.FinancialYearStart(c.Context(), orgID, to)
+	if err != nil {
+		return httpError(err)
+	}
+	from, err := dateParam(c, "fromDate", yearStart)
 	if err != nil {
 		return err
 	}
