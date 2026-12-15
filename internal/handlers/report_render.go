@@ -384,24 +384,44 @@ func renderBalanceSheet(orgName string, bs *repository.BalanceSheet) models.Repo
 	}
 	r.Rows = append(r.Rows, section("Assets", bs.Assets, bs.TotalAssets, bs.ComparativeTotalAssets))
 	r.Rows = append(r.Rows, section("Liabilities", bs.Liabilities, bs.TotalLiabilities, bs.ComparativeTotalLiabilities))
-	// Equity lists its accounts plus the retained-earnings roll-up, then one
-	// Total Equity row — built explicitly so it does not borrow the generic
-	// section's trailing total.
+	// Equity lists the current year's earnings, then its accounts, then the
+	// earnings of the years before. Xero prints those on the Retained Earnings
+	// account, so they are added to it when the chart has one (the account with
+	// that role) and shown as a line of their own only when it has not.
+	prior := bs.RetainedEarnings.Sub(bs.CurrentYearEarnings)
+	var priorCmp *decimal.Decimal
+	if bs.ComparativeRetainedEarnings != nil && bs.ComparativeCurrentYear != nil {
+		v := bs.ComparativeRetainedEarnings.Sub(*bs.ComparativeCurrentYear)
+		priorCmp = &v
+	}
 	equity := models.ReportRow{RowType: models.ReportRowTypeSection, Title: "Equity"}
+	equity.Rows = append(equity.Rows, models.ReportRow{
+		RowType: models.ReportRowTypeRow,
+		Cells: []models.ReportCell{
+			txt("Current Year Earnings"),
+			money(bs.CurrentYearEarnings),
+			moneyPtr(bs.ComparativeCurrentYear),
+		},
+	})
+	priorPlaced := false
 	for _, row := range bs.Equity {
+		if row.SystemRole == "RETAINEDEARNINGS" && !priorPlaced {
+			row.Amount = row.Amount.Add(prior)
+			if row.Comparative != nil && priorCmp != nil {
+				v := row.Comparative.Add(*priorCmp)
+				row.Comparative = &v
+			}
+			priorPlaced = true
+		}
 		equity.Rows = append(equity.Rows, accountRow(row))
 	}
-	equity.Rows = append(equity.Rows,
-		models.ReportRow{
+	if !priorPlaced && (!prior.IsZero() || (priorCmp != nil && !priorCmp.IsZero())) {
+		equity.Rows = append(equity.Rows, models.ReportRow{
 			RowType: models.ReportRowTypeRow,
-			Cells: []models.ReportCell{
-				txt("Retained Earnings"),
-				money(bs.RetainedEarnings),
-				moneyPtr(bs.ComparativeRetainedEarnings),
-			},
-		},
-		summaryRowPtr("Total Equity", bs.TotalEquity, bs.ComparativeTotalEquity),
-	)
+			Cells:   []models.ReportCell{txt("Retained Earnings"), money(prior), moneyPtr(priorCmp)},
+		})
+	}
+	equity.Rows = append(equity.Rows, summaryRowPtr("Total Equity", bs.TotalEquity, bs.ComparativeTotalEquity))
 	r.Rows = append(r.Rows, equity)
 	netAssets := bs.TotalAssets.Sub(bs.TotalLiabilities)
 	var cmpNetAssets *decimal.Decimal

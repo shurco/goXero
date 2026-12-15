@@ -187,18 +187,23 @@ func (r *ReportRepository) TrialBalance(ctx context.Context, orgID uuid.UUID, fr
 	if err != nil {
 		return nil, err
 	}
+	priorEarnings, err := r.priorYearsEarnings(ctx, orgID, ytdFrom)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT a.account_id, a.code, a.name, a.type,
 		        COALESCE(SUM(CASE WHEN l.journal_date >= $2 AND l.journal_date <= $3
 		                          THEN l.net_amount END),0) AS period_net,
 		        COALESCE(SUM(CASE WHEN l.journal_date >= $4 AND l.journal_date <= $3
 		                          THEN l.net_amount END),0) AS ytd_net,
-		        COALESCE(SUM(l.net_amount),0) AS closing
+		        COALESCE(SUM(l.net_amount),0) AS closing,
+		        COALESCE(a.system_account,'') = 'RETAINEDEARNINGS' AS is_retained_earnings
 		   FROM accounts a
 		   LEFT JOIN (`+periodJoin("$3")+`
 		   ) l ON l.account_id = a.account_id
 		  WHERE a.organisation_id = $1
-		  GROUP BY a.account_id, a.code, a.name, a.type
+		  GROUP BY a.account_id, a.code, a.name, a.type, a.system_account
 		  ORDER BY a.code`,
 		orgID, from, to, ytdFrom)
 	if err != nil {
@@ -212,15 +217,39 @@ func (r *ReportRepository) TrialBalance(ctx context.Context, orgID uuid.UUID, fr
 		// derived from the net, so no column can disagree with the one it was
 		// derived from.
 		var periodNet, ytdNet decimal.Decimal
+		var isRetainedEarnings bool
 		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType,
-			&periodNet, &ytdNet, &row.ClosingBalance); err != nil {
+			&periodNet, &ytdNet, &row.ClosingBalance, &isRetainedEarnings); err != nil {
 			return nil, err
+		}
+		if isRetainedEarnings {
+			row.ClosingBalance = row.ClosingBalance.Add(priorEarnings)
 		}
 		row.Debit, row.Credit = SplitSigned(periodNet)
 		row.YTDDebit, row.YTDCredit = SplitSigned(ytdNet)
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// priorYearsEarnings is the net result of every profit-and-loss account up to
+// the day before `ytdFrom` (the financial year start), signed like a journal line
+// (credit-negative). Xero's Trial Balance and Balance Sheet carry it on the
+// Retained Earnings account, because a year's profit is not posted into that
+// account until the year is closed: without it the balance-sheet accounts, which
+// are reported at their closing balance, and the profit-and-loss accounts, which
+// are reported for the year only, do not add to zero.
+func (r *ReportRepository) priorYearsEarnings(ctx context.Context, orgID uuid.UUID, ytdFrom time.Time) (decimal.Decimal, error) {
+	var sum decimal.Decimal
+	err := r.pool.QueryRow(ctx,
+		`SELECT COALESCE(SUM(l.net_amount),0)
+		   FROM gl_journal_lines l
+		   JOIN gl_journals j ON j.journal_id = l.journal_id
+		   JOIN accounts a ON a.account_id = l.account_id
+		  WHERE j.organisation_id = $1 AND j.journal_date < $2
+		    AND a.type IN (`+quotedList(pnlAccountTypes...)+`)`,
+		orgID, ytdFrom).Scan(&sum)
+	return sum, err
 }
 
 // PnLRow covers one line of the Profit & Loss statement. `Comparative` is nil
@@ -361,10 +390,15 @@ type BalanceSheetRow struct {
 	AccountCode string           `json:"AccountCode"`
 	AccountName string           `json:"AccountName"`
 	AccountType string           `json:"AccountType"`
+	SystemRole  string           `json:"-"`
 	Amount      decimal.Decimal  `json:"Amount"`
 	Comparative *decimal.Decimal `json:"Comparative,omitempty"`
 }
 
+// BalanceSheet. RetainedEarnings is the whole profit-and-loss roll-up, every year
+// to date; CurrentYearEarnings is the part of it earned in the financial year that
+// contains AsOf, and the rest was earned in the years before — what Xero prints as
+// Retained Earnings.
 type BalanceSheet struct {
 	AsOf                        time.Time         `json:"AsOf"`
 	ComparativeAsOf             *time.Time        `json:"ComparativeAsOf,omitempty"`
@@ -375,6 +409,8 @@ type BalanceSheet struct {
 	TotalLiabilities            decimal.Decimal   `json:"TotalLiabilities"`
 	TotalEquity                 decimal.Decimal   `json:"TotalEquity"`
 	RetainedEarnings            decimal.Decimal   `json:"RetainedEarnings"`
+	CurrentYearEarnings         decimal.Decimal   `json:"CurrentYearEarnings"`
+	ComparativeCurrentYear      *decimal.Decimal  `json:"ComparativeCurrentYearEarnings,omitempty"`
 	ComparativeTotalAssets      *decimal.Decimal  `json:"ComparativeTotalAssets,omitempty"`
 	ComparativeTotalLiabilities *decimal.Decimal  `json:"ComparativeTotalLiabilities,omitempty"`
 	ComparativeTotalEquity      *decimal.Decimal  `json:"ComparativeTotalEquity,omitempty"`
@@ -389,17 +425,29 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 	if cmp != nil && cmp.After(cutoff) {
 		cutoff = *cmp
 	}
+	yearStart, err := r.FinancialYearStart(ctx, orgID, asOf)
+	if err != nil {
+		return nil, err
+	}
+	cmpYearStart := time.Time{}
+	if cmp != nil {
+		if cmpYearStart, err = r.FinancialYearStart(ctx, orgID, *cmp); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := r.pool.Query(ctx,
-		`SELECT a.account_id, a.code, a.name, a.type,
+		`SELECT a.account_id, a.code, a.name, a.type, COALESCE(a.system_account,''),
 		        COALESCE(SUM(CASE WHEN l.journal_date <= $2 THEN l.net_amount END),0) AS balance,
-		        COALESCE(SUM(CASE WHEN l.journal_date <= $3 THEN l.net_amount END),0) AS comparative
+		        COALESCE(SUM(CASE WHEN l.journal_date <= $3 THEN l.net_amount END),0) AS comparative,
+		        COALESCE(SUM(CASE WHEN l.journal_date >= $5 AND l.journal_date <= $2 THEN l.net_amount END),0) AS year_balance,
+		        COALESCE(SUM(CASE WHEN l.journal_date >= $6 AND l.journal_date <= $3 THEN l.net_amount END),0) AS year_comparative
 		   FROM accounts a
 		   LEFT JOIN (`+periodJoin("$4")+`
 		   ) l ON l.account_id = a.account_id
 		  WHERE a.organisation_id = $1
-		  GROUP BY a.account_id, a.code, a.name, a.type
+		  GROUP BY a.account_id, a.code, a.name, a.type, a.system_account
 		  ORDER BY a.type, a.code`,
-		orgID, asOf, cmpAsOf(cmp), cutoff)
+		orgID, asOf, cmpAsOf(cmp), cutoff, yearStart, cmpYearStart)
 	if err != nil {
 		return nil, err
 	}
@@ -412,12 +460,13 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 		bs.ComparativeTotalLiabilities = zeroPtr()
 		bs.ComparativeTotalEquity = zeroPtr()
 		bs.ComparativeRetainedEarnings = zeroPtr()
+		bs.ComparativeCurrentYear = zeroPtr()
 	}
 	for rows.Next() {
 		var row BalanceSheetRow
-		var comparative decimal.Decimal
-		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType,
-			&row.Amount, &comparative); err != nil {
+		var comparative, yearBalance, yearComparative decimal.Decimal
+		if err := rows.Scan(&row.AccountID, &row.AccountCode, &row.AccountName, &row.AccountType, &row.SystemRole,
+			&row.Amount, &comparative, &yearBalance, &yearComparative); err != nil {
 			return nil, err
 		}
 		// Liabilities and equity are credit-normal — flip the sign so they
@@ -433,7 +482,24 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 			row.Comparative = &comparative
 		}
 		switch row.AccountType {
-		case models.AccountTypeBank, models.AccountTypeCurrent, models.AccountTypeFixed,
+		case models.AccountTypeBank:
+			// Xero reports an overdrawn bank account as a current liability, each
+			// column on its own: an account in credit at the comparative date and
+			// overdrawn now stands on both sides.
+			asset, liability := splitOverdraft(row, comparative, cmp != nil)
+			bs.Assets = append(bs.Assets, asset)
+			bs.TotalAssets = bs.TotalAssets.Add(asset.Amount)
+			if bs.ComparativeTotalAssets != nil {
+				*bs.ComparativeTotalAssets = bs.ComparativeTotalAssets.Add(*asset.Comparative)
+			}
+			if liability != nil {
+				bs.Liabilities = append(bs.Liabilities, *liability)
+				bs.TotalLiabilities = bs.TotalLiabilities.Add(liability.Amount)
+				if bs.ComparativeTotalLiabilities != nil {
+					*bs.ComparativeTotalLiabilities = bs.ComparativeTotalLiabilities.Add(*liability.Comparative)
+				}
+			}
+		case models.AccountTypeCurrent, models.AccountTypeFixed,
 			models.AccountTypePrepayment, models.AccountTypeInventory, models.AccountTypeNonCurrent:
 			bs.Assets = append(bs.Assets, row)
 			bs.TotalAssets = bs.TotalAssets.Add(row.Amount)
@@ -458,8 +524,10 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 			models.AccountTypeOverheads, models.AccountTypeDepreciatn, models.AccountTypeWages:
 			// Net P/L rolls into retained earnings.
 			bs.RetainedEarnings = bs.RetainedEarnings.Sub(row.Amount)
+			bs.CurrentYearEarnings = bs.CurrentYearEarnings.Sub(yearBalance)
 			if bs.ComparativeRetainedEarnings != nil {
 				*bs.ComparativeRetainedEarnings = bs.ComparativeRetainedEarnings.Sub(comparative)
+				*bs.ComparativeCurrentYear = bs.ComparativeCurrentYear.Sub(yearComparative)
 			}
 		}
 	}
@@ -468,6 +536,32 @@ func (r *ReportRepository) BalanceSheet(ctx context.Context, orgID uuid.UUID, as
 		*bs.ComparativeTotalEquity = bs.ComparativeTotalEquity.Add(*bs.ComparativeRetainedEarnings)
 	}
 	return bs, rows.Err()
+}
+
+// splitOverdraft returns the asset line of a bank account — what is in credit —
+// and, when any column is overdrawn, the liability line carrying the overdraft
+// as a positive amount. Both lines always carry a Comparative, so the caller can
+// total either side without checking for one.
+func splitOverdraft(row BalanceSheetRow, comparative decimal.Decimal, hasComparative bool) (asset BalanceSheetRow, liability *BalanceSheetRow) {
+	inCredit := func(v decimal.Decimal) decimal.Decimal { return decimal.Max(v, decimal.Zero) }
+	overdrawn := func(v decimal.Decimal) decimal.Decimal { return decimal.Max(v.Neg(), decimal.Zero) }
+
+	asset = row
+	asset.Amount = inCredit(row.Amount)
+	assetCmp := inCredit(comparative)
+	asset.Comparative = &assetCmp
+
+	if overdrawn(row.Amount).IsZero() && overdrawn(comparative).IsZero() {
+		return asset, nil
+	}
+	l := row
+	l.Amount = overdrawn(row.Amount)
+	liabilityCmp := overdrawn(comparative)
+	l.Comparative = &liabilityCmp
+	if !hasComparative {
+		asset.Comparative, l.Comparative = nil, nil
+	}
+	return asset, &l
 }
 
 func cmpAsOf(p *time.Time) time.Time {
