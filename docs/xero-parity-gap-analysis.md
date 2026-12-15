@@ -1,7 +1,7 @@
 # Xero parity gap analysis
 
 Real Xero (Demo Company (US), navigation and report catalogue captured from the live UI on
-2026-12-15) against goXero at commit `5195da4` (`main`). Read-only inventory: no code was changed.
+2026-12-15) against goXero as of the `fix/reports-xero-us-parity` pull request (feature inventory read from `main` at `5195da4`).
 
 ## Method and legend
 
@@ -249,9 +249,8 @@ Two Xero datasets have been used. Do not confuse them.
 * **Demo Company (US)**, captured 2026-12-15: `internal/handlers/testdata/xero_us/` (README.md,
   `expected.json`, `journal.csv`, `chart.csv`, `aged_*.csv`) and
   `reports_xero_us_{parity,aged,exec_summary}_integration_test.go`, `xero_us_fixture_test.go`.
-  **These exist only on the unmerged branch `fix/reports-xero-us-parity` (head `a6c72f1`), not on
-  `main` (`5195da4`).** The branch also changes `P/report.go`, `P/gl.go`, `P/invoice.go`; the code
-  claims below were read on both trees and agree unless stated.
+  The code claims below were read on both `main` (`5195da4`) and the pull request branch and agree
+  unless stated.
 
 | goXero report | Verified against Xero figures? | Where |
 |---|---|---|
